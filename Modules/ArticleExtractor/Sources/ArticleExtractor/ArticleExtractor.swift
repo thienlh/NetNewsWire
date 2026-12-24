@@ -7,33 +7,34 @@
 //
 
 import Foundation
-import RSCore
 import RSWeb
 import ActivityLog
 import ErrorLog
-import Secrets
 
 public enum ArticleExtractorState: Sendable {
-    case ready
-    case processing
-    case failedToParse
-    case complete
+	case ready
+	case processing
+	case failedToParse
+	case complete
 	case cancelled
 }
 
-public enum ArticleExtractorError: LocalizedError {
+public enum ArticleExtractorError: LocalizedError, Sendable {
 	case noContent
-	/// The extraction service’s `messages` text, such as “Cannot extract this URL.”
-	case serverMessage(String, httpError: WebserviceError?)
+	case responseTooLarge(maxBytes: Int)
+	case extractionFailed(String)
+	case missingBundleResource
 
 	public var errorDescription: String? {
 		switch self {
 		case .noContent:
 			"No article content found"
-		case .serverMessage(let message, let httpError?):
-			"\(httpError.localizedDescription) — \(message)"
-		case .serverMessage(let message, nil):
+		case .responseTooLarge(let maxBytes):
+			"Article exceeds the maximum supported size (\(maxBytes / (1024 * 1024)) MB)"
+		case .extractionFailed(let message):
 			message
+		case .missingBundleResource:
+			"Article extraction script could not be loaded"
 		}
 	}
 }
@@ -49,31 +50,32 @@ public enum ArticleExtractorError: LocalizedError {
 	public private(set) var state = ArticleExtractorState.ready
 
 	private let delegate: ArticleExtractorDelegate
-    private let url: URL
+	private let url: URL
+	private let fetcher: HTMLDocumentFetcher
+	private let engine: WebxtractEngine
 	private var extractionTask: Task<Void, Never>?
 	private var activityID: Int?
 
 	private static let errorLogSourceID = 103
 
-	public init?(_ articleLink: String, delegate: ArticleExtractorDelegate) {
-		self.articleLink = articleLink
-		self.delegate = delegate
+	public convenience init?(_ articleLink: String, delegate: ArticleExtractorDelegate) {
+		self.init(articleLink, delegate: delegate, fetcher: .shared, engine: .shared)
+	}
 
-		let clientURL = "https://extract.feedbin.com/parser"
-		let username = SecretKey.mercuryClientID
+	init?(_ articleLink: String, delegate: ArticleExtractorDelegate, fetcher: HTMLDocumentFetcher, engine: WebxtractEngine) {
 		let articleLinkToUse = ArticleExtractor.specialCaseExtractionLink(for: articleLink) ?? articleLink
-		let signature = articleLinkToUse.hmacUsingSHA1(key: SecretKey.mercuryClientSecret)
-
-		if let base64URL = ArticleExtractor.base64URLEncodedString(articleLinkToUse) {
-			let fullURL = "\(clientURL)/\(username)/\(signature)?base64_url=\(base64URL)"
-			if let url = URL(string: fullURL) {
-				self.url = url
-				return
-			}
+		guard let url = URL(string: articleLinkToUse),
+			  let scheme = url.scheme?.lowercased(),
+			  scheme == "http" || scheme == "https" else {
+			return nil
 		}
 
-		return nil
-    }
+		self.articleLink = articleLink
+		self.delegate = delegate
+		self.url = url
+		self.fetcher = fetcher
+		self.engine = engine
+	}
 
 	public func process() {
 		state = .processing
@@ -82,36 +84,28 @@ public enum ArticleExtractorError: LocalizedError {
 		ActivityLog.shared.didStart(id: activityID)
 		self.activityID = activityID
 
+		let targetURL = url
+		let fetcher = fetcher
+		let engine = engine
+
 		extractionTask = Task {
 			do {
-				let (data, response) = try await URLSession.shared.data(from: url)
-				guard state != .cancelled else {
+				let fetched = try await fetcher.fetch(url: targetURL)
+				guard state != .cancelled, !Task.isCancelled else {
 					return
 				}
-				guard response.statusIsOK else {
-					let httpError = WebserviceError.httpError(status: response.forcedStatusCode, responseBody: URLSession.responseBodyForError(data))
-					if let serverMessage = Self.serverMessage(in: data) {
-						throw ArticleExtractorError.serverMessage(serverMessage, httpError: httpError)
-					}
-					throw httpError
+
+				let extractedArticle = try await engine.extract(html: fetched.html, url: fetched.finalURL)
+				guard state != .cancelled, !Task.isCancelled else {
+					return
 				}
 
-				let decoder = JSONDecoder()
-				decoder.dateDecodingStrategy = .iso8601
-				let extractedArticle = try decoder.decode(ExtractedArticle.self, from: data)
 				article = extractedArticle
-				guard extractedArticle.content != nil else {
-					if let serverMessage = Self.serverMessage(in: data) {
-						throw ArticleExtractorError.serverMessage(serverMessage, httpError: nil)
-					}
-					throw ArticleExtractorError.noContent
-				}
-
 				state = .complete
-				ActivityLog.shared.didComplete(id: activityID, message: ActivityLog.dataSizeMessage(data))
+				ActivityLog.shared.didComplete(id: activityID, message: ActivityLog.dataSizeMessage(fetched.data))
 				delegate.articleExtractionDidComplete(extractedArticle: extractedArticle)
 			} catch {
-				guard state != .cancelled else {
+				guard state != .cancelled, !Task.isCancelled else {
 					return
 				}
 				state = .failedToParse
@@ -128,40 +122,6 @@ public enum ArticleExtractorError: LocalizedError {
 		}
 		state = .cancelled
 		extractionTask?.cancel()
-	}
-
-	/// Base64URL encoding, as required by Feedbin’s `base64_url` parameter.
-	// TODO: When the deployment target reaches macOS/iOS 26.4, use `base64EncodedString(options: .base64URLAlphabet)`.
-	static func base64URLEncodedString(_ string: String) -> String? {
-		string.data(using: .utf8)?.base64EncodedString()
-			.replacingOccurrences(of: "+", with: "-")
-			.replacingOccurrences(of: "/", with: "_")
-	}
-}
-
-private struct ServerErrorResponse: Decodable {
-	let messages: String
-}
-
-private extension ArticleExtractor {
-
-	/// The `messages` text from an extraction service error response.
-	static func serverMessage(in data: Data) -> String? {
-		try? JSONDecoder().decode(ServerErrorResponse.self, from: data).messages
-	}
-
-	func postErrorLogNotification(_ error: Error, fileName: String = #fileID, functionName: String = #function, lineNumber: Int = #line) {
-		let userInfo = ErrorLogUserInfoKey.userInfo(sourceName: "Reader View", sourceID: Self.errorLogSourceID, operation: "Extracting article: \(articleLink)", errorMessage: Self.errorLogMessage(error), fileName: fileName, functionName: functionName, lineNumber: lineNumber)
-		NotificationCenter.default.post(name: .appDidEncounterError, object: self, userInfo: userInfo)
-	}
-
-	/// HTTP failures show the status and response body, which includes any server message.
-	static func errorLogMessage(_ error: Error) -> String {
-		var errorToLog = error
-		if case ArticleExtractorError.serverMessage(_, let httpError?) = error {
-			errorToLog = httpError
-		}
-		return errorToLog.localizedDescription + (WebserviceError.serverResponseSuffix(for: errorToLog) ?? "")
 	}
 
 	/// Returns a URL string optimized for extraction, applying site-specific transformations where needed.
@@ -183,5 +143,17 @@ private extension ArticleExtractor {
 		}
 
 		return nil
+	}
+}
+
+private extension ArticleExtractor {
+
+	func postErrorLogNotification(_ error: Error, fileName: String = #fileID, functionName: String = #function, lineNumber: Int = #line) {
+		let userInfo = ErrorLogUserInfoKey.userInfo(sourceName: "Reader View", sourceID: Self.errorLogSourceID, operation: "Extracting article: \(articleLink)", errorMessage: Self.errorLogMessage(error), fileName: fileName, functionName: functionName, lineNumber: lineNumber)
+		NotificationCenter.default.post(name: .appDidEncounterError, object: self, userInfo: userInfo)
+	}
+
+	static func errorLogMessage(_ error: Error) -> String {
+		error.localizedDescription + (WebserviceError.serverResponseSuffix(for: error) ?? "")
 	}
 }

@@ -11,21 +11,22 @@ let package = Package(
 			targets: ["ArticleExtractor"])
 	],
 	dependencies: [
-		.package(path: "../RSCore"),
 		.package(path: "../RSWeb"),
 		.package(path: "../ActivityLog"),
-		.package(path: "../ErrorLog"),
-		.package(path: "../Secrets")
+		.package(path: "../ErrorLog")
 	],
 	targets: [
 		.target(
 			name: "ArticleExtractor",
 			dependencies: [
-				"RSCore",
 				"RSWeb",
 				"ActivityLog",
-				"ErrorLog",
-				"Secrets"
+				"ErrorLog"
+			],
+			resources: [
+				.copy("Resources/webxtract.browser.mjs"),
+				.copy("Resources/LICENSE"),
+				.copy("Resources/THIRD_PARTY_LICENSES.txt")
 			],
 			swiftSettings: [
 				.enableUpcomingFeature("NonisolatedNonsendingByDefault"),
