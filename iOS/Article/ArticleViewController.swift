@@ -309,7 +309,7 @@ final class ArticleViewController: UIViewController {
 		starBarButtonItem.isEnabled = true
 
 		let permalinkPresent = article.preferredLink != nil
-		articleExtractorButton.isEnabled = permalinkPresent && !AppDefaults.isDeveloperBuild
+		articleExtractorButton.isEnabled = permalinkPresent
 		updateArticleExtractorMenuRepresentation()
 		actionBarButtonItem.isEnabled = permalinkPresent
 
